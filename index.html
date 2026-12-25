@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>트레일러 길찾기</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+  <aside id="panel">
+    <header>
+      <h1>트레일러 길찾기</h1>
+      <p>자전거 트레일러로 가는 한적한 길과 시간대별 날씨</p>
+    </header>
+
+    <section>
+      <h2>경로</h2>
+      <ol id="points"></ol>
+      <div class="row">
+        <button id="add-via" type="button">+ 경유지</button>
+        <button id="round-trip" type="button">왕복으로</button>
+        <button id="reset" type="button" class="ghost">초기화</button>
+      </div>
+      <p class="hint">지도를 눌러서도 출발·경유·도착 지점과 막힌 곳을 정할 수 있습니다.</p>
+    </section>
+
+    <section>
+      <h2>설정</h2>
+      <div class="grid2">
+        <label>출발 시각
+          <input id="depart" type="datetime-local">
+        </label>
+        <label>평균 속도 (km/h)
+          <input id="speed" type="number" min="5" max="30" step="1">
+        </label>
+        <label>트레일러 폭 (cm)
+          <input id="width" type="number" min="40" max="150" step="5">
+        </label>
+        <label>차도 피하기
+          <select id="caution">
+            <option value="1">보통</option>
+            <option value="1.6">조심</option>
+            <option value="2.5">매우 조심 (멀리 돌아감)</option>
+          </select>
+        </label>
+      </div>
+    </section>
+
+    <div id="status" role="status"></div>
+
+    <section id="sec-summary" hidden>
+      <h2>요약</h2>
+      <div id="stats"></div>
+      <div id="mix-bar"></div>
+      <ul id="mix-legend"></ul>
+      <div id="stretches"></div>
+      <div class="row">
+        <button id="gpx" type="button">GPX 내보내기</button>
+      </div>
+    </section>
+
+    <section id="sec-weather" hidden>
+      <h2>시간표와 날씨</h2>
+      <div id="rain-banner"></div>
+      <div id="depart-compare"></div>
+      <ol id="timeline"></ol>
+      <p class="hint">날씨: Open-Meteo 시간별 예보. 2~3일 이후 예보와 국지성 소나기는 빗나갈 수 있습니다.</p>
+    </section>
+
+    <section id="sec-hazards" hidden>
+      <h2>폭·장애물 확인</h2>
+      <div id="hazard-status"></div>
+      <ul id="hazards"></ul>
+      <p class="hint">오픈스트리트맵에 기록된 정보만 확인합니다. 기록되지 않은 볼라드나 좁은 길은 나오지 않습니다.</p>
+    </section>
+
+    <section id="sec-blocked">
+      <h2>내가 기록한 막힌 곳</h2>
+      <ul id="blocked"></ul>
+      <p class="hint" id="blocked-empty">지도에서 지점을 누르고 "막힌 곳으로 기록"을 고르면 다음 경로부터 피해 갑니다.</p>
+    </section>
+
+    <footer>
+      <p>지도 © OpenStreetMap 기여자 · 경로 BRouter · 날씨 Open-Meteo · 검색 Photon</p>
+    </footer>
+  </aside>
+  <div id="map"></div>
+</div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="profile.js"></script>
+<script src="hazards.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
