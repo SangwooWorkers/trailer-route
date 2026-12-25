@@ -361,9 +361,10 @@
     const cats = new Array(Math.max(0, n - 1)).fill('quiet');
     const tagsAt = new Array(Math.max(0, n - 1)).fill(null);
     const msgs = props.messages || [];
+    const nodeEls = [];
     if (msgs.length > 1) {
       const head = msgs[0];
-      const iLon = head.indexOf('Longitude'), iLat = head.indexOf('Latitude'), iDist = head.indexOf('Distance'), iTags = head.indexOf('WayTags');
+      const iLon = head.indexOf('Longitude'), iLat = head.indexOf('Latitude'), iDist = head.indexOf('Distance'), iTags = head.indexOf('WayTags'), iNode = head.indexOf('NodeTags');
       let from = 0, distSum = 0;
       for (let m = 1; m < msgs.length; m++) {
         const row = msgs[m];
@@ -378,6 +379,12 @@
           while (to < n - 1 && cum[to] < distSum - 1) to++;
         }
         if (m === msgs.length - 1) to = n - 1;
+        // 경로 서버는 지나가는 지점의 장애물(볼라드, 차단봉, 높은 턱 등)도 함께 알려 준다
+        const nt = iNode >= 0 ? parseTags(row[iNode]) : {};
+        if (nt.barrier || nt.kerb === 'raised') {
+          delete nt.nodeaccessgranted;
+          nodeEls.push({ type: 'node', id: 'r' + m, lat, lon, tags: nt });
+        }
         const tags = parseTags(row[iTags]);
         const cat = classify(tags);
         for (let j = from; j < to; j++) { cats[j] = cat; tagsAt[j] = tags; }
@@ -409,7 +416,7 @@
     const gScale = rawGain > 0 ? ascend / rawGain : 0;
     for (let i = 1; i < n; i++) gain[i] *= gScale;
 
-    return { coords, cum, cats, tagsAt, wpIdx, gain, ascend, pts: pts.slice(), total: cum[n - 1], hazards: null, hazardError: null };
+    return { coords, cum, cats, tagsAt, wpIdx, gain, ascend, nodeEls, pts: pts.slice(), total: cum[n - 1], hazards: null, widthNote: '' };
   }
 
   // 이동 시간(초): 평지 속도 + 오르막 1m당 5초
@@ -707,63 +714,65 @@
   }
 
   // ---------- 폭·장애물 확인 ----------
+  const OVERPASS_MIRRORS = [
+    null, // 모듈 기본값(overpass-api.de, 실패 시 kumi)
+    'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
+    'https://overpass.private.coffee/api/interpreter',
+  ];
+  const widthCache = new Map();
+
   async function runHazards(my, round) {
     hazardLayer.clearLayers();
     if (typeof checkHazards !== 'function') return;
     $('sec-hazards').hidden = false;
-    $('hazards').innerHTML = '';
-    $('hazard-status').textContent = '경로의 폭과 장애물 정보를 확인하는 중…';
-    try {
-      // 공개 서버가 자주 느리거나 멈춰서, 경로를 약 5km씩 나눠 차례로 묻고
-      // 구간마다 기본 서버와 미러 중 먼저 온 답을 쓴다. 실패한 구간은 건너뛴다.
-      const chunks = [];
-      for (let i = 1, s = 0; i < R.coords.length; i++) {
-        if (R.cum[i] - R.cum[s] >= 5000 || i === R.coords.length - 1) { chunks.push([s, i]); s = i; }
-      }
-      const MIRROR = 'https://maps.mail.ru/osm/tools/overpass/api/interpreter';
-      const seen = new Set();
-      const list = [];
-      let failed = 0;
-      for (let c = 0; c < chunks.length; c++) {
-        const [a, b] = chunks[c];
-        const part = R.coords.slice(a, b + 1);
-        const stop = new AbortController();
-        try {
-          const l = await Promise.any([
-            checkHazards(part, state.width / 100, { signal: stop.signal }),
-            checkHazards(part, state.width / 100, { signal: stop.signal, endpoint: MIRROR }),
-          ]);
-          l.forEach((h) => {
-            const k = h.osmType + h.osmId;
-            if (!seen.has(k)) { seen.add(k); list.push({ ...h, routeIndex: (h.routeIndex || 0) + a }); }
-          });
-        } catch (e) { failed++; }
-        stop.abort();
-        if (my !== routeSeq) return;
-        if (c + 1 < chunks.length) $('hazard-status').textContent = `경로의 폭과 장애물 정보를 확인하는 중… (${c + 1}/${chunks.length})`;
-      }
-      if (failed === chunks.length) throw new Error('확인 실패');
-      R.hazardMissed = failed ? `${chunks.length}개 구간 중 ${failed}개는 서버 응답이 없어 확인하지 못했습니다.` : '';
+    const tw = state.width / 100;
+
+    // 1단계(즉시): 경로 서버가 함께 준 장애물 정보
+    const instant = checkHazards._classify(R.nodeEls, R.coords, tw);
+    if (avoidBlocks(instant, round)) return;
+    R.hazards = instant;
+    R.widthNote = '길 폭 정보를 추가로 확인하는 중…';
+    renderHazards();
+
+    // 2단계(뒤에서): 길 폭과 장애물 폭은 지도 정보 서버에 묻는다. 여러 서버 중 먼저 온 답을 쓴다.
+    const key = tw + '|' + R.coords.length + '|' + R.coords[0].join(',') + '|' + R.coords[R.coords.length - 1].join(',') + '|' + Math.round(R.total);
+    let extra = widthCache.get(key);
+    if (!extra) {
+      const stop = new AbortController();
+      try {
+        extra = await Promise.any(OVERPASS_MIRRORS.map((endpoint) => {
+          const opts = { signal: stop.signal };
+          if (endpoint) opts.endpoint = endpoint;
+          return checkHazards(R.coords, tw, opts);
+        }));
+        widthCache.set(key, extra);
+      } catch (e) { extra = null; }
+      stop.abort();
       if (my !== routeSeq) return;
-      const fresh = list.filter((h) => h.level === 'block' && !autoNogos.some((a) => haversine([a.lng, a.lat], [h.lng, h.lat]) < 10));
-      if (fresh.length && round < 2 && !autoDisabled) {
-        fresh.forEach((h) => autoNogos.push({ lat: h.lat, lng: h.lng, title: h.title }));
-        computeRoute(round + 1);
-        return;
-      }
-      R.hazards = list;
-      renderHazards();
-    } catch (e) {
-      if (my !== routeSeq) return;
-      $('hazard-status').innerHTML = '폭·장애물 정보를 확인하지 못했습니다(지도 정보 서버 응답 없음). ';
-      const b = document.createElement('button');
-      b.type = 'button'; b.textContent = '다시 확인';
-      b.onclick = () => runHazards(routeSeq, 2);
-      $('hazard-status').appendChild(b);
     }
+    if (!extra) {
+      R.widthNote = '길 폭 정보는 지도 정보 서버가 응답하지 않아 확인하지 못했습니다.';
+      renderHazards(true);
+      return;
+    }
+    // 같은 자리의 장애물은 폭 정보가 있는 서버 쪽 결과로 바꾼다
+    const merged = extra.concat(instant.filter((h) => !extra.some((x) => x.osmType === 'node' && haversine([x.lng, x.lat], [h.lng, h.lat]) < 3)));
+    if (avoidBlocks(merged, round)) return;
+    R.hazards = merged;
+    R.widthNote = '';
+    renderHazards();
   }
 
-  function renderHazards() {
+  // 통과가 어려운 곳이 새로 나오면 피해서 다시 계산한다(최대 2번)
+  function avoidBlocks(list, round) {
+    const fresh = list.filter((h) => h.level === 'block' && !autoNogos.some((a) => haversine([a.lng, a.lat], [h.lng, h.lat]) < 10));
+    if (!fresh.length || round >= 2 || autoDisabled) return false;
+    fresh.forEach((h) => autoNogos.push({ lat: h.lat, lng: h.lng, title: h.title }));
+    computeRoute(round + 1);
+    return true;
+  }
+
+  function renderHazards(retry) {
     hazardLayer.clearLayers();
     const ul = $('hazards');
     ul.innerHTML = '';
@@ -773,9 +782,15 @@
     const parts = [];
     if (autoNogos.length) parts.push(`트레일러 폭(${state.width}cm)보다 좁은 곳 ${autoNogos.length}곳을 자동으로 피해 갔습니다.`);
     if (autoDisabled) parts.push('좁은 곳을 피하는 길을 찾지 못해 원래 경로를 유지했습니다.');
-    if (R.hazardMissed) parts.push(R.hazardMissed);
-    parts.push(list.length ? `경로 위에서 확인할 곳 ${list.length}곳을 찾았습니다.` : '지도에 기록된 좁은 길이나 장애물이 없습니다.');
-    $('hazard-status').textContent = parts.join(' ');
+    parts.push(list.length ? `경로 위에서 확인할 곳 ${list.length}곳을 찾았습니다.` : (R.widthNote ? '경로 위에 기록된 장애물이 없습니다.' : '지도에 기록된 좁은 길이나 장애물이 없습니다.'));
+    if (R.widthNote) parts.push(R.widthNote);
+    $('hazard-status').textContent = parts.join(' ') + ' ';
+    if (retry) {
+      const b = document.createElement('button');
+      b.type = 'button'; b.textContent = '다시 확인';
+      b.onclick = () => runHazards(routeSeq, 2);
+      $('hazard-status').appendChild(b);
+    }
     list.slice().sort((a, b) => order[a.level] - order[b.level] || (a.routeIndex || 0) - (b.routeIndex || 0)).forEach((h) => {
       L.marker([h.lat, h.lng], {
         icon: L.divIcon({ className: '', html: `<div class="mk ${h.level}">!</div>`, iconSize: [22, 22], iconAnchor: [11, 11] }),

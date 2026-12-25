@@ -19,17 +19,16 @@
   var PRIMARY_ENDPOINT = 'https://overpass-api.de/api/interpreter';
   var FALLBACK_ENDPOINT = 'https://overpass.kumi.systems/api/interpreter';
 
-  var QUERY_RADIUS_M = 3;        // Overpass around 반경 (단순화 오차만큼 더 넓힌다)
   // 경로 "위"로 보는 거리. BRouter 경로는 OSM 노드를 그대로 지나므로 실제로 지나는
   // 노드는 0.4m 안쪽에 있다(실측). 3m로 두면 옆 보도의 볼라드·연석, 길가에 줄지어 선
   // 볼라드, 나란한 길까지 잡혀서 클라이언트에서는 훨씬 좁게 본다.
   var NODE_ON_ROUTE_M = 0.6;     // 장애물 노드
   var WAY_ON_ROUTE_M = 1.0;      // 길의 노드
-  var SIMPLIFY_TOL_M = 1;        // Douglas–Peucker 허용 오차
-  var MAX_QUERY_POINTS = 3000;   // 이보다 많으면 허용 오차를 키워 다시 단순화
   var PRIMARY_TIMEOUT_MS = 25000;  // 첫 서버가 응답 없으면 이만큼만 기다리고 넘어간다
   var FALLBACK_TIMEOUT_MS = 40000;
   var GRID_CELL_M = 30;
+  var BBOX_CHUNK_M = 2000;       // 질의용 사각형 하나가 덮는 경로 길이
+  var BBOX_PAD_DEG = 0.00015;    // 사각형 여유 (약 15m)
 
   var CAR_FREE = {
     cycleway: '자전거도로', path: '오솔길', footway: '보행로', pedestrian: '보행자도로',
@@ -151,47 +150,6 @@
     };
   }
 
-  /** Douglas–Peucker (반복형). 남길 인덱스 배열을 돌려준다. */
-  function simplifyIndices(pts, tol) {
-    var n = pts.length;
-    if (n <= 2) {
-      var all = [];
-      for (var a = 0; a < n; a++) all.push(a);
-      return all;
-    }
-    var keep = new Uint8Array(n);
-    keep[0] = 1; keep[n - 1] = 1;
-    var stack = [0, n - 1];
-    var tol2 = tol * tol;
-    while (stack.length) {
-      var last = stack.pop(), first = stack.pop();
-      if (last - first < 2) continue;
-      var ax = pts[first][0], ay = pts[first][1];
-      var dx = pts[last][0] - ax, dy = pts[last][1] - ay;
-      var len2 = dx * dx + dy * dy;
-      var maxD = -1, idx = -1;
-      for (var i = first + 1; i < last; i++) {
-        var px = pts[i][0] - ax, py = pts[i][1] - ay, d2;
-        if (len2 === 0) {
-          d2 = px * px + py * py;
-        } else {
-          var t = (px * dx + py * dy) / len2;
-          if (t < 0) t = 0; else if (t > 1) t = 1;
-          var ex = px - t * dx, ey = py - t * dy;
-          d2 = ex * ex + ey * ey;
-        }
-        if (d2 > maxD) { maxD = d2; idx = i; }
-      }
-      if (maxD > tol2) {
-        keep[idx] = 1;
-        stack.push(first, idx, idx, last);
-      }
-    }
-    var out = [];
-    for (var k = 0; k < n; k++) if (keep[k]) out.push(k);
-    return out;
-  }
-
   /** 경로 선분들의 격자 색인. nearest(x, y)는 pad 이내 가장 가까운 선분을 찾는다. */
   function buildRouteIndex(pts, pad) {
     var n = pts.length;
@@ -247,33 +205,42 @@
 
   // -------------------------------------------------------------- overpass
 
+  // 경로를 약 2km씩 잘라 각 조각을 감싸는 작은 사각형 안에서 태그로만 찾는다.
+  // 경로선 주변 검색(around)은 과부하 걸린 공개 서버에서 수십 초씩 걸려서 쓰지 않는다.
+  // 사각형 안의 이웃 요소가 함께 오지만, 경로 위인지는 어차피 classify 에서 다시 잰다.
   function buildQuery(coords, pts) {
-    var tol = SIMPLIFY_TOL_M;
-    var idx = simplifyIndices(pts, tol);
-    while (idx.length > MAX_QUERY_POINTS && tol < 16) {
-      tol *= 2;
-      idx = simplifyIndices(pts, tol);
+    var boxes = [], seen = {};
+    var s = 0, acc = 0;
+    function push(a, b) {
+      var S = 90, W = 180, N = -90, E = -180;
+      for (var i = a; i <= b; i++) {
+        var c = coords[i];
+        if (c[1] < S) S = c[1];
+        if (c[1] > N) N = c[1];
+        if (c[0] < W) W = c[0];
+        if (c[0] > E) E = c[0];
+      }
+      var key = [S - BBOX_PAD_DEG, W - BBOX_PAD_DEG, N + BBOX_PAD_DEG, E + BBOX_PAD_DEG]
+        .map(function (v) { return v.toFixed(4); }).join(',');
+      if (!seen[key]) { seen[key] = true; boxes.push(key); } // 왕복 경로의 같은 구간은 한 번만
     }
-    var parts = [];
-    for (var i = 0; i < idx.length; i++) {
-      var c = coords[idx[i]];
-      parts.push(c[1].toFixed(6) + ',' + c[0].toFixed(6));
+    for (var i = 1; i < coords.length; i++) {
+      var dx = pts[i][0] - pts[i - 1][0], dy = pts[i][1] - pts[i - 1][1];
+      acc += Math.sqrt(dx * dx + dy * dy);
+      if (acc >= BBOX_CHUNK_M || i === coords.length - 1) { push(s, i); s = i; acc = 0; }
     }
-    // 단순화로 밀려난 만큼 반경을 넓혀 받고, 정확한 거리는 원본 경로로 다시 잰다.
-    var radius = QUERY_RADIUS_M + tol;
-    var line = parts.join(',');
-    // 경로 주변 노드를 한 번만 구하고(.rn), 길은 그 노드를 지나는 것만 본다(.rw).
-    // "따라간다"의 조건이 '연속한 두 노드가 경로 위'이므로 이것으로 충분하다.
-    return '[out:json][timeout:25];' +
-      'node(around:' + radius + ',' + line + ')->.rn;' +
-      'way(bn.rn)[highway]->.rw;' +
-      '(' +
-      'node.rn[barrier];' +
-      'node.rn[kerb=raised];' +
-      'way.rw[~"^(width|est_width|maxwidth|maxwidth:physical)$"~"."];' +
-      'way.rw[highway=steps];' +
-      ');' +
-      'out tags geom;';
+    var q = '[out:json][timeout:25];(';
+    for (var k = 0; k < boxes.length; k++) {
+      var bb = '(' + boxes[k] + ');';
+      q += 'node[barrier]' + bb +
+        'node[kerb=raised]' + bb +
+        'way[highway=steps]' + bb +
+        'way[highway][width]' + bb +
+        'way[highway][est_width]' + bb +
+        'way[highway][maxwidth]' + bb +
+        'way[highway]["maxwidth:physical"]' + bb;
+    }
+    return q + ');out tags geom;';
   }
 
   function abortError() {
