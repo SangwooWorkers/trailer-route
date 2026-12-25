@@ -9,7 +9,7 @@
  *   opts.endpoint  Overpass URL (선택)
  *
  *   Hazard = { lat, lng, level: 'block'|'warn'|'info', title, detail,
- *              osmType, osmId, widthM, routeIndex }
+ *              osmType, osmId, widthM, lengthM, routeIndex }
  *
  * 의존성 없음. 브라우저 <script>로 그대로 불러 쓴다.
  */
@@ -474,6 +474,7 @@
         level: h.level, title: h.title, detail: h.detail,
         osmType: el.type, osmId: el.id,
         widthM: h.widthM,
+        lengthM: pos.lengthM || 0,   // 길(way)일 때 경로가 따라가는 구간 길이
         routeIndex: pos.routeIndex
       });
     }

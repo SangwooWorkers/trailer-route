@@ -275,13 +275,16 @@
     setStatus(round ? '좁은 곳을 피해 다시 계산하는 중…' : '경로 계산 중…');
     try {
       const nogos = state.blocked.map((b) => `${b.lng.toFixed(6)},${b.lat.toFixed(6)},15`)
-        .concat(autoNogos.map((b) => `${b.lng.toFixed(6)},${b.lat.toFixed(6)},12`));
+        .concat(autoNogos.filter((b) => !b.line).map((b) => `${b.lng.toFixed(6)},${b.lat.toFixed(6)},6`));
+      // 좁은 길은 점 하나가 아니라 지나가는 구간 전체를 선으로 막는다
+      const lines = autoNogos.filter((b) => b.line).map((b) => b.line.map((c) => `${c[0].toFixed(6)},${c[1].toFixed(6)}`).join(','));
       const lonlats = pts.map((p) => `${p.lng.toFixed(6)},${p.lat.toFixed(6)}`).join('|');
       let json = null;
       for (let attempt = 0; attempt < 2 && !json; attempt++) {
         const pid = await getProfileId(attempt > 0);
         let url = `${BROUTER}?lonlats=${lonlats}&profile=${pid}&alternativeidx=0&format=geojson`;
         if (nogos.length) url += '&nogos=' + nogos.join('|');
+        if (lines.length) url += '&polylines=' + lines.join('|');
         const r = await fetch(url);
         const text = await r.text();
         if (my !== routeSeq) return;
@@ -738,17 +741,22 @@
     const key = tw + '|' + R.coords.length + '|' + R.coords[0].join(',') + '|' + R.coords[R.coords.length - 1].join(',') + '|' + Math.round(R.total);
     let extra = widthCache.get(key);
     if (!extra) {
-      const stop = new AbortController();
-      try {
-        extra = await Promise.any(OVERPASS_MIRRORS.map((endpoint) => {
-          const opts = { signal: stop.signal };
-          if (endpoint) opts.endpoint = endpoint;
-          return checkHazards(R.coords, tw, opts);
-        }));
-        widthCache.set(key, extra);
-      } catch (e) { extra = null; }
-      stop.abort();
-      if (my !== routeSeq) return;
+      // 과부하 때는 서버들이 곧바로 거절하기도 해서, 실패하면 잠시 뒤 한 번 더 묻는다
+      for (let attempt = 0; attempt < 2 && !extra; attempt++) {
+        if (attempt) await new Promise((res) => setTimeout(res, 6000));
+        if (my !== routeSeq) return;
+        const stop = new AbortController();
+        try {
+          extra = await Promise.any(OVERPASS_MIRRORS.map((endpoint) => {
+            const opts = { signal: stop.signal };
+            if (endpoint) opts.endpoint = endpoint;
+            return checkHazards(R.coords, tw, opts);
+          }));
+          widthCache.set(key, extra);
+        } catch (e) { extra = null; }
+        stop.abort();
+        if (my !== routeSeq) return;
+      }
     }
     if (!extra) {
       R.widthNote = '길 폭 정보는 지도 정보 서버가 응답하지 않아 확인하지 못했습니다.';
@@ -763,11 +771,20 @@
     renderHazards();
   }
 
-  // 통과가 어려운 곳이 새로 나오면 피해서 다시 계산한다(최대 2번)
+  // 통과가 어려운 곳이 새로 나오면 피해서 다시 계산한다(최대 3번)
   function avoidBlocks(list, round) {
-    const fresh = list.filter((h) => h.level === 'block' && !autoNogos.some((a) => haversine([a.lng, a.lat], [h.lng, h.lat]) < 10));
-    if (!fresh.length || round >= 2 || autoDisabled) return false;
-    fresh.forEach((h) => autoNogos.push({ lat: h.lat, lng: h.lng, title: h.title }));
+    const fresh = list.filter((h) => h.level === 'block' && !autoNogos.some((a) => haversine([a.lng, a.lat], [h.lng, h.lat]) < 5));
+    if (!fresh.length || round >= 3 || autoDisabled) return false;
+    fresh.forEach((h) => {
+      const item = { lat: h.lat, lng: h.lng, title: h.title };
+      if (h.lengthM > 8 && h.routeIndex != null) {
+        // 경로가 그 길을 따라가는 구간(양 끝 교차점은 빼고)을 선으로 잡는다
+        const mid = R.cum[h.routeIndex], half = h.lengthM / 2 - 2;
+        const line = R.coords.filter((c, i) => R.cum[i] >= mid - half && R.cum[i] <= mid + half);
+        if (line.length >= 2) item.line = line;
+      }
+      autoNogos.push(item);
+    });
     computeRoute(round + 1);
     return true;
   }
@@ -782,13 +799,15 @@
     const parts = [];
     if (autoNogos.length) parts.push(`트레일러 폭(${state.width}cm)보다 좁은 곳 ${autoNogos.length}곳을 자동으로 피해 갔습니다.`);
     if (autoDisabled) parts.push('좁은 곳을 피하는 길을 찾지 못해 원래 경로를 유지했습니다.');
+    const left = list.filter((h) => h.level === 'block').length;
+    if (left && !(R.widthNote || '').endsWith('…')) parts.push(`피하지 못한 통과 어려운 곳이 ${left}곳 남아 있으니 아래 목록을 확인하세요.`);
     parts.push(list.length ? `경로 위에서 확인할 곳 ${list.length}곳을 찾았습니다.` : (R.widthNote ? '경로 위에 기록된 장애물이 없습니다.' : '지도에 기록된 좁은 길이나 장애물이 없습니다.'));
     if (R.widthNote) parts.push(R.widthNote);
     $('hazard-status').textContent = parts.join(' ') + ' ';
     if (retry) {
       const b = document.createElement('button');
       b.type = 'button'; b.textContent = '다시 확인';
-      b.onclick = () => runHazards(routeSeq, 2);
+      b.onclick = () => runHazards(routeSeq, 0);
       $('hazard-status').appendChild(b);
     }
     list.slice().sort((a, b) => order[a.level] - order[b.level] || (a.routeIndex || 0) - (b.routeIndex || 0)).forEach((h) => {
