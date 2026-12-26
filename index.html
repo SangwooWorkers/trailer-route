@@ -45,7 +45,29 @@
             <option value="2.5">매우 조심 (멀리 돌아감)</option>
           </select>
         </label>
+        <label>신호등 피하기
+          <select id="signal">
+            <option value="50">보통</option>
+            <option value="250">적게</option>
+            <option value="600">최대한 적게 (멀리 돌아감)</option>
+          </select>
+        </label>
+        <label>자전거도로 우선
+          <select id="bike-first">
+            <option value="0">보통</option>
+            <option value="0.4">우선</option>
+            <option value="0.9">강하게 (멀리 돌아감)</option>
+          </select>
+        </label>
       </div>
+      <details id="kakao-box">
+        <summary>장소 검색 (아파트·상호 이름 찾기)</summary>
+        <p class="hint">기본 검색은 공개 지도(OpenStreetMap)에 등록된 이름만 찾습니다. 카카오 개발자 사이트에서 받은 JavaScript 키를 넣으면 카카오맵 장소 검색을 함께 씁니다. 키는 이 기기에만 저장됩니다.</p>
+        <label>카카오 JavaScript 키
+          <input id="kakao-key" type="text" autocomplete="off" spellcheck="false" placeholder="키 붙여넣기">
+        </label>
+        <p id="kakao-state" class="hint"></p>
+      </details>
     </section>
 
     <div id="status" role="status"></div>

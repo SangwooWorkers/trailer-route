@@ -1,7 +1,12 @@
 // 트레일러용 BRouter 경로 프로필을 만든다.
 // roadScale: 차도 회피 강도 (1 = 보통, 1.6 = 조심, 2.5 = 매우 조심)
-function buildTrailerProfile(roadScale) {
+// signalCost: 신호등 하나를 몇 m 돌아가는 것과 같게 볼지 (기본 250)
+// bikeFirst: 자전거도로가 아닌 길에 더하는 비용 (0 = 보통, 0.4 = 우선, 0.9 = 강하게)
+function buildTrailerProfile(roadScale, signalCost, bikeFirst) {
   const s = roadScale;
+  const sig = Math.round(signalCost == null ? 250 : signalCost);
+  const bf = Number(bikeFirst) || 0;
+  const q = (base) => (base + bf).toFixed(2);
   const n = (base) => (1 + base * s).toFixed(2);
   const p = (base) => (base * s).toFixed(2);
 
@@ -117,19 +122,19 @@ assign costfactor
 
   if      ( highway=cycleway ) then 1.0
   else if ( highway=pedestrian ) then ( if bikeallowed then 1.5 else 2.5 )
-  else if ( highway=living_street ) then 1.05
+  else if ( highway=living_street ) then ${q(1.05)}
   else if ( highway=path|footway|track|bridleway ) then
   (
     if bikedesignated then 1.0
-    else if bikeallowed then 1.3
+    else if bikeallowed then ${q(1.3)}
     else if highway=track then ( if tracktype=grade1 then 1.3 else 2.5 )
-    else 1.6
+    else ${q(1.6)}
   )
 
   else add roadextra
 
-       if ( highway=residential ) then 1.15
-  else if ( highway=service ) then 1.35
+       if ( highway=residential ) then ${q(1.15)}
+  else if ( highway=service ) then ${q(1.35)}
   else if ( highway=unclassified|road ) then ${n(0.4)}
   else if ( highway=tertiary|tertiary_link ) then ( if hascycleway then 1.3 else ${n(1.5)} )
   else if ( highway=secondary|secondary_link ) then ( if hascycleway then 1.8 else ${n(4)} )
@@ -170,7 +175,7 @@ assign initialcost =
   add barriercost
   add ( if kerb=raised then 300 else 0 )
   (
-    if or highway=traffic_signals and highway=crossing crossing=traffic_signals then 20
+    if or highway=traffic_signals and highway=crossing crossing=traffic_signals then ${sig}
     else if bikeaccess then 0
     else ( if footaccess then 100 else 1000000 )
   )

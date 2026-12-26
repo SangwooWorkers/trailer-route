@@ -18,7 +18,7 @@
   // ---------- 상태 ----------
   let uid = 1;
   const newPoint = () => ({ id: uid++, name: '', lat: null, lng: null, stay: 0 });
-  const state = { points: [newPoint(), newPoint()], width: 80, speed: 12, caution: 1.6, depart: '', blocked: [] };
+  const state = { points: [newPoint(), newPoint()], width: 80, speed: 12, caution: 1.6, signal: 250, bikeFirst: 0.4, depart: '', blocked: [] };
   try {
     const saved = JSON.parse(localStorage.getItem(LS_KEY) || 'null');
     if (saved && Array.isArray(saved.points) && saved.points.length >= 2) {
@@ -122,6 +122,86 @@
     return { title, sub };
   }
 
+  // ---------- 장소 검색 ----------
+  const KAKAO_LS = 'trailer-kakao-key';
+  const kakaoKey = () => { try { return (localStorage.getItem(KAKAO_LS) || '').trim(); } catch (e) { return ''; } };
+  let kakaoReady = null; let kakaoError = '';
+  function loadKakao() {
+    const key = kakaoKey();
+    if (!key) return Promise.reject(new Error('no key'));
+    if (!kakaoReady) {
+      kakaoReady = new Promise((resolve, reject) => {
+        const sc = document.createElement('script');
+        sc.src = `https://dapi.kakao.com/v2/maps/sdk.js?appkey=${encodeURIComponent(key)}&libraries=services&autoload=false`;
+        sc.onload = () => {
+          if (!window.kakao || !kakao.maps) { reject(new Error('sdk')); return; }
+          kakao.maps.load(() => resolve(new kakao.maps.services.Places()));
+        };
+        sc.onerror = () => reject(new Error('load'));
+        document.head.appendChild(sc);
+        setTimeout(() => reject(new Error('timeout')), 8000);
+      });
+      kakaoReady.catch(() => { kakaoReady = null; });
+    }
+    return kakaoReady;
+  }
+  async function searchKakao(q) {
+    const places = await loadKakao();
+    const c = map.getCenter();
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('timeout')), 8000);
+      places.keywordSearch(q, (data, status) => {
+        clearTimeout(timer);
+        const S = kakao.maps.services.Status;
+        if (status === S.OK) {
+          resolve(data.map((d) => ({ title: d.place_name, sub: d.road_address_name || d.address_name || '', lat: Number(d.y), lng: Number(d.x) })));
+        } else if (status === S.ZERO_RESULT) resolve([]);
+        else reject(new Error('kakao'));
+      }, { location: new kakao.maps.LatLng(c.lat, c.lng), size: 8 });
+    });
+  }
+  async function searchPhoton(q) {
+    const c = map.getCenter();
+    const r = await fetch(`https://photon.komoot.io/api/?q=${encodeURIComponent(q)}&limit=6&lat=${c.lat.toFixed(3)}&lon=${c.lng.toFixed(3)}`);
+    const j = await r.json();
+    return (j.features || []).map((f) => {
+      const lab = placeLabel(f.properties);
+      return { title: lab.title, sub: lab.sub, lat: f.geometry.coordinates[1], lng: f.geometry.coordinates[0] };
+    });
+  }
+  async function searchPlaces(q) {
+    const m = q.match(/^\s*(-?\d{1,2}\.\d+)\s*[, ]\s*(-?\d{1,3}\.\d+)\s*$/);
+    if (m) return [{ title: `좌표 (${m[1]}, ${m[2]})`, sub: '입력한 좌표', lat: Number(m[1]), lng: Number(m[2]) }];
+    if (kakaoKey()) {
+      try {
+        const k = await searchKakao(q);
+        kakaoError = '';
+        if (k.length) return k;
+      } catch (e) {
+        kakaoError = '카카오 검색에 연결하지 못했습니다. 키와 등록한 사이트 주소를 확인하세요.';
+      }
+      renderKakaoState();
+    }
+    try { return await searchPhoton(q); } catch (e) { return []; }
+  }
+  function renderKakaoState() {
+    const el = $('kakao-state');
+    if (!el) return;
+    el.textContent = kakaoError || (kakaoKey() ? '카카오 검색 사용 중' : '사용 안 함 (기본 검색만 사용)');
+    el.classList.toggle('err', !!kakaoError);
+  }
+  (function initKakaoUi() {
+    const inp = $('kakao-key');
+    if (!inp) return;
+    inp.value = kakaoKey();
+    inp.addEventListener('change', () => {
+      try { localStorage.setItem(KAKAO_LS, inp.value.trim()); } catch (e) { /* 무시 */ }
+      kakaoReady = null; kakaoError = '';
+      renderKakaoState();
+    });
+    renderKakaoState();
+  })();
+
   function renderPoints() {
     const ol = $('points');
     ol.innerHTML = '';
@@ -149,30 +229,26 @@
         if (q.length < 2) { closeSuggest(); return; }
         timer = setTimeout(async () => {
           const my = ++seq;
-          const c = map.getCenter();
-          try {
-            const r = await fetch(`https://photon.komoot.io/api/?q=${encodeURIComponent(q)}&limit=6&lat=${c.lat.toFixed(3)}&lon=${c.lng.toFixed(3)}`);
-            const j = await r.json();
-            if (my !== seq) return;
-            closeSuggest();
-            const ul = document.createElement('ul');
-            ul.className = 'suggest';
-            (j.features || []).forEach((f) => {
-              const lab = placeLabel(f.properties);
-              const it = document.createElement('li');
-              it.innerHTML = `${esc(lab.title)}<small>${esc(lab.sub)}</small>`;
-              it.onmousedown = (ev) => {
-                ev.preventDefault();
-                const [lng, lat] = f.geometry.coordinates;
-                closeSuggest();
-                setPoint(p, lat, lng, lab.title);
-                map.setView([lat, lng], Math.max(map.getZoom(), 14));
-              };
-              ul.appendChild(it);
-            });
-            if (!ul.children.length) ul.innerHTML = '<li>검색 결과가 없습니다. 지도에서 직접 눌러 주세요.</li>';
-            main.appendChild(ul);
-          } catch (e) { /* 검색 실패는 조용히 */ }
+          const found = await searchPlaces(q);
+          if (my !== seq) return;
+          closeSuggest();
+          const ul = document.createElement('ul');
+          ul.className = 'suggest';
+          found.forEach((f) => {
+            const it = document.createElement('li');
+            it.innerHTML = `${esc(f.title)}<small>${esc(f.sub)}</small>`;
+            it.onmousedown = (ev) => {
+              ev.preventDefault();
+              closeSuggest();
+              setPoint(p, f.lat, f.lng, f.title);
+              map.setView([f.lat, f.lng], Math.max(map.getZoom(), 14));
+            };
+            ul.appendChild(it);
+          });
+          if (!ul.children.length) {
+            ul.innerHTML = `<li class="none">검색 결과가 없습니다. ${kakaoKey() ? '' : '아파트·상호 이름은 아래 설정의 "장소 검색"에서 카카오 검색을 켜면 찾을 수 있습니다. '}지도에서 직접 눌러도 됩니다.</li>`;
+          }
+          main.appendChild(ul);
         }, 350);
       });
       input.addEventListener('blur', () => setTimeout(closeSuggest, 150));
@@ -247,12 +323,12 @@
 
   const profileIds = {};
   async function getProfileId(force) {
-    const key = 'trailer-prof-' + state.caution;
+    const key = ['trailer-prof2', state.caution, state.signal, state.bikeFirst].join('-');
     if (!force) {
       if (profileIds[key]) return profileIds[key];
       try { const c = sessionStorage.getItem(key); if (c) return (profileIds[key] = c); } catch (e) { /* 무시 */ }
     }
-    const r = await fetch(BROUTER + '/profile', { method: 'POST', body: buildTrailerProfile(Number(state.caution)) });
+    const r = await fetch(BROUTER + '/profile', { method: 'POST', body: buildTrailerProfile(Number(state.caution), Number(state.signal), Number(state.bikeFirst)) });
     const j = await r.json();
     if (!j.profileid || j.error) throw new Error('경로 프로필 등록 실패: ' + (j.error || '알 수 없는 오류'));
     profileIds[key] = j.profileid;
@@ -365,6 +441,7 @@
     const tagsAt = new Array(Math.max(0, n - 1)).fill(null);
     const msgs = props.messages || [];
     const nodeEls = [];
+    const signals = [];
     if (msgs.length > 1) {
       const head = msgs[0];
       const iLon = head.indexOf('Longitude'), iLat = head.indexOf('Latitude'), iDist = head.indexOf('Distance'), iTags = head.indexOf('WayTags'), iNode = head.indexOf('NodeTags');
@@ -388,6 +465,7 @@
           delete nt.nodeaccessgranted;
           nodeEls.push({ type: 'node', id: 'r' + m, lat, lon, tags: nt });
         }
+        if (nt.highway === 'traffic_signals' || nt.crossing === 'traffic_signals') signals.push(to);
         const tags = parseTags(row[iTags]);
         const cat = classify(tags);
         for (let j = from; j < to; j++) { cats[j] = cat; tagsAt[j] = tags; }
@@ -419,15 +497,17 @@
     const gScale = rawGain > 0 ? ascend / rawGain : 0;
     for (let i = 1; i < n; i++) gain[i] *= gScale;
 
-    return { coords, cum, cats, tagsAt, wpIdx, gain, ascend, nodeEls, pts: pts.slice(), total: cum[n - 1], hazards: null, widthNote: '' };
+    return { coords, cum, cats, tagsAt, wpIdx, gain, ascend, nodeEls, signals, pts: pts.slice(), total: cum[n - 1], hazards: null, widthNote: '' };
   }
 
-  // 이동 시간(초): 평지 속도 + 오르막 1m당 5초
+  // 이동 시간(초): 평지 속도 + 오르막 1m당 5초 + 신호등 하나당 평균 25초 대기
   function moveSeconds() {
     const v = Math.max(3, Number(state.speed) || 12) / 3.6;
     const n = R.coords.length;
     const t = new Array(n).fill(0);
-    for (let i = 1; i < n; i++) t[i] = t[i - 1] + (R.cum[i] - R.cum[i - 1]) / v + R.gain[i] * 5;
+    const wait = new Array(n).fill(0);
+    (R.signals || []).forEach((i) => { if (i > 0 && i < n) wait[i] += 25; });
+    for (let i = 1; i < n; i++) t[i] = t[i - 1] + (R.cum[i] - R.cum[i - 1]) / v + R.gain[i] * 5 + wait[i];
     return t;
   }
 
@@ -554,7 +634,7 @@
     const plan = buildRows(depart);
     const sameDay = new Date(depart).toDateString() === new Date(plan.endMs).toDateString();
     $('stats').innerHTML = `
-      <div class="stat"><b>${fmtKm(R.total)}</b><span>거리 · 오르막 ${Math.round(R.ascend)}m</span></div>
+      <div class="stat"><b>${fmtKm(R.total)}</b><span>오르막 ${Math.round(R.ascend)}m · 신호등 ${(R.signals || []).length}곳</span></div>
       <div class="stat"><b>${fmtDur(plan.moveSec)}</b><span>이동 시간${plan.staySec ? ' · 체류 ' + fmtDur(plan.staySec) : ''}</span></div>
       <div class="stat"><b>${fmtTime(depart)}</b><span>${fmtDay(depart)} 출발</span></div>
       <div class="stat"><b>${fmtTime(plan.endMs)}</b><span>${sameDay ? '' : fmtDay(plan.endMs) + ' '}${plan.staySec && R.pts[R.pts.length - 1].stay ? '일정 종료' : '도착'}</span></div>`;
@@ -851,10 +931,14 @@ ${trk}
   $('speed').value = state.speed;
   $('width').value = state.width;
   $('caution').value = String(state.caution);
+  $('signal').value = String(state.signal);
+  $('bike-first').value = String(state.bikeFirst);
   $('depart').addEventListener('change', () => { if ($('depart').value) { state.depart = $('depart').value; save(); renderSchedule(); } });
   $('speed').addEventListener('change', () => { state.speed = Math.min(30, Math.max(5, Number($('speed').value) || 12)); $('speed').value = state.speed; save(); renderSchedule(); });
   $('width').addEventListener('change', () => { state.width = Math.min(150, Math.max(40, Number($('width').value) || 80)); $('width').value = state.width; save(); userChangedRoute(); });
   $('caution').addEventListener('change', () => { state.caution = Number($('caution').value); save(); userChangedRoute(); });
+  $('signal').addEventListener('change', () => { state.signal = Number($('signal').value); save(); userChangedRoute(); });
+  $('bike-first').addEventListener('change', () => { state.bikeFirst = Number($('bike-first').value); save(); userChangedRoute(); });
   $('add-via').onclick = () => { state.points.splice(state.points.length - 1, 0, newPoint()); save(); renderPoints(); };
   $('round-trip').onclick = () => {
     const first = state.points[0], last = state.points[state.points.length - 1];
